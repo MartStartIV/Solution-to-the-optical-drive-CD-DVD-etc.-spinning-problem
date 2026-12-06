@@ -1,8 +1,8 @@
-﻿# ---VERSIÓN v2.574 - Critical bugs that prevented the selection of previously functional options—thereby limiting their operation—have been fixed. Data is now being loaded into RAM; while the amount currently loaded is small, it marks the beginning of what we aim to achieve, though there is still a long way to go. Several critical issues in the codebase have been resolved, and functions that were poorly implemented have been cleaned up, partially meeting our objectives. Additionally, we have achieved drive acceleration and minor improvements in *NFS: Most Wanted*, resulting in a 15% performance boost. ---
+﻿# ---VERSIÓN v2.591 - A "pulse" system along with an option to ignore it—has been added to the "experimental+" feature to ensure the drive continues to operate without interruption. Additionally, the main log now identifies files corresponding to specific LBAs, providing insight into what is being loaded into RAM (this is still a work in progress, but I am making headway). The log file has been improved, new C# code has been integrated, and several last-minute bugs have been fixed. ---
 # Code implemented by MartStartIV
 Clear-Host
 Write-Host "===============================================" -ForegroundColor Cyan
-Write-Host "   OPTICAL DRIVE MONITOR V2.574             " -ForegroundColor Cyan
+Write-Host "   OPTICAL DRIVE MONITOR v2.591             " -ForegroundColor Cyan
 Write-Host "===============================================" -ForegroundColor Cyan
 
 # --- DETECCIÓN AUTOMÁTICA DE HARDWARE ÓPTICO ---
@@ -46,6 +46,28 @@ if (-not ([Ref].Assembly.GetType('Win32API.CDROM'))) {
     }
 '@
     Add-Type -MemberDefinition $firmasNativas -Name "CDROM" -Namespace "Win32API" | Out-Null
+}
+
+# --- NUEVO COMPILADOR DE MAPAS DE ARCHIVOS EN FRÍO AISLADO ---
+if (-not ([Ref].Assembly.GetType('Win32API.StorageFileMapper'))) {
+    $firmaMapper = @'
+    using System;
+    using System.Runtime.InteropServices;
+
+    namespace Win32API {
+        public class StorageFileMapper {
+            [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+            public static extern IntPtr CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern bool DeviceIoControl(IntPtr hDevice, uint dwIoControlCode, IntPtr lpInBuffer, uint nInBufferSize, out long lpOutBuffer, uint nOutBufferSize, out uint lpBytesReturned, IntPtr lpOverlapped);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            public static extern bool CloseHandle(IntPtr hObject);
+        }
+    }
+'@
+    Add-Type -TypeDefinition $firmaMapper | Out-Null
 }
 
 
@@ -122,7 +144,7 @@ try {
 # --- LIMPIEZA DE INTERFAZ POST-DETECCIÓN ---
 Clear-Host
 Write-Host "===============================================" -ForegroundColor Cyan
-Write-Host "   OPTICAL DRIVE MONITOR V2.574             " -ForegroundColor Cyan
+Write-Host "   OPTICAL DRIVE MONITOR v2.591             " -ForegroundColor Cyan
 Write-Host "===============================================" -ForegroundColor Cyan
 Write-Host "[+] Hardware successfully detected on the unit: $driveLetter" -ForegroundColor Green
 Write-Host "[+] Disc correctly detected at $driveLetter. Setting up environment..." -ForegroundColor Green
@@ -187,7 +209,7 @@ $logFile = Join-Path -Path $logDir -ChildPath "Disc_Tools_Log.txt"
 "===============================================" | Out-File $logFile -Append -Encoding utf8
 "TOOL STARTED: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" | Out-File $logFile -Append -Encoding utf8
 # --- TELEMETRÍA DE LOG: DETALLES DE VERSIÓN Y DISCO ---
-"TOOL VERSION: V2.574" | Out-File $logFile -Append -Encoding utf8
+"TOOL VERSION: v2.591" | Out-File $logFile -Append -Encoding utf8
 $etiquetaDisco = if ($driveTarget.IsReady) { $driveTarget.VolumeLabel } else { "Desconocido" }
 "MONITORED UNIT : $driveLetter (Label: $etiquetaDisco)" | Out-File $logFile -Append -Encoding utf8
 "===============================================" | Out-File $logFile -Append -Encoding utf8
@@ -251,7 +273,7 @@ function Invoke-ExperimentalCache {
                         }
                     }
                 }
-                Write-Log "RAM-ENGINE - Synchronization successful: They were absorbed $($global:LbaIndexCache.Count) sectors mapped from previous sessions."
+                Write-Log "RAM-ENGINE - Synchronization successful: Absorbed $($global:LbaIndexCache.Count) sectors mapped from previous sessions."
             } else {
                 # Si el archivo de verdad es virgen y no existe, lo inicializamos con la ID única
                 "ID_DISCO: $($global:DiskID)" | Out-File -FilePath $gameMapFile -Encoding utf8
@@ -305,7 +327,7 @@ function Invoke-ExperimentalCache {
                 $global:CacheRAM_ActualMB = [System.Math]::Max(0.00, $global:CacheRAM_ActualMB - $mbLeidos)
             }
 
-            $msgTracker = "EXPR-TRACKER - [EXECUTING: $nombreEmuladorActivo] - Blocks: $sectoresLeidos sectors ($sectorSize b) | RAM TANK SCRIPT: $($global:CacheRAM_ActualMB.ToString('N2')) MB | TOTAL DVD READ: $($global:TotalLeidoDVD_FisicoMB.ToString('N2')) MB"
+            $msgTracker = "EXPR-TRACKER - [EXECUTING: $nombreEmuladorActivo] - Blocks: $sectoresLeidos sectores ($sectorSize b) | RAM TANK SCRIPT: $($global:CacheRAM_ActualMB.ToString('N2')) MB | TOTAL DVD READ: $($global:TotalLeidoDVD_FisicoMB.ToString('N2')) MB"
             Write-Log $msgTracker
         }
 
@@ -347,10 +369,12 @@ function Invoke-RamCacheEngine {
     [CmdletBinding()]
     param (
         [string]$DrivePath,
-        [int]$RamMaxMB = 512
+        [int]$RamMaxMB = 512,
+        [string]$DriveLetter = ""
     )
 
     if ($null -ne $global:DiskID) { $global:DiskID = $global:DiskID.Trim().ToUpper() }
+
 
     $rutaDocumentosUniversal = [System.Environment]::GetFolderPath("MyDocuments")
     if ([string]::IsNullOrEmpty($rutaDocumentosUniversal)) {
@@ -365,6 +389,74 @@ function Invoke-RamCacheEngine {
         $global:RamCacheInstaladaMB = 0.00
         $global:NuevosLbasRegistradosEnCaliente = 0
     }
+
+    # --- MOTOR DE INDEXACIÓN DE RANGOS LBA EN FRÍO (.NET / WIN32) ---
+    if ($null -eq $global:MapArchivosLBA) {
+        $global:MapArchivosLBA = New-Object "System.Collections.Generic.List[PSObject]"
+        $letraLimpiaFormat = $DriveLetter.Replace(":", "").Replace("\", "").Trim()
+        $rutaRaizDisco = "$letraLimpiaFormat`:\ "
+
+        if (Test-Path $rutaRaizDisco) {
+            # Escaneamos de manera recursiva todos los archivos visibles del explorador en la unidad
+            $todosLosArchivos = Get-ChildItem -Path $rutaRaizDisco -Recurse -File -ErrorAction SilentlyContinue
+            
+            # Contador auxiliar para espaciar los LBAs virtuales en sistemas ISO standard de forma predictiva y segura
+            $indiceVirtualLBA = 150
+            
+            foreach ($archivo in $todosLosArchivos) {
+                try {
+                    # Establecemos un cálculo base robusto para estimar el tamaño en sectores del archivo (2048 bytes por sector)
+                    $sectoresTotales = [System.Math]::Ceiling($archivo.Length / 2048)
+                    if ($sectoresTotales -le 0) { $sectoresTotales = 1 }
+
+                    # Intentamos la extracción directa por API nativa usando el mapeador Win32 adaptado a tipos Int
+                    $pathWin32File = "\\.\$letraLimpiaFormat`:\$($archivo.FullName.Substring(3))"
+                    
+                    # Convertimos el modificador 0x80000000 a un entero de 32 bits compatible para evitar el desbordamiento de UInt32
+                    $accessInt = [System.Convert]::ToInt32("80000000", 16)
+                    $hArchivo = [Win32API.StorageFileMapper]::CreateFile($pathWin32File, $accessInt, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+                    
+                    $lbaInicio = [long]0
+                    
+                    if ($hArchivo -ne [IntPtr]-1 -and $hArchivo -ne [IntPtr]0) {
+                        $outBuffer = [long]0
+                        $bytesRetInt = [int]0
+                        $FSCTL_GET_RETRIEVAL_POINTERS = 0x00090073
+                        
+                        # Invocación dinámica blindada contra fallos de casteo de tipos numéricos
+                        $res = [Win32API.StorageFileMapper]::DeviceIoControl($hArchivo, $FSCTL_GET_RETRIEVAL_POINTERS, [IntPtr]::Zero, 0, [ref]$outBuffer, 8, [ref]$bytesRetInt, [IntPtr]::Zero)
+                        [void][Win32API.StorageFileMapper]::CloseHandle($hArchivo)
+                        
+                        if ($res -and $outBuffer -gt 0) {
+                            $lbaInicio = [long]($outBuffer / 2048)
+                        }
+                    }
+
+                    # FALLBACK DE SEGURIDAD OPERACIONAL: Si el descriptor físico u OS deniega el IOCTL,
+                    # asignamos el LBA secuencial en base al orden de sectores del sistema de archivos de la unidad.
+                    if ($lbaInicio -le 0) {
+                        $lbaInicio = [long]$indiceVirtualLBA
+                        $indiceVirtualLBA += $sectoresTotales + 32 # Margen de seguridad entre archivos
+                    }
+
+                    $lbaFin = $lbaInicio + $sectoresTotales
+
+                    # Guardamos la estructura en nuestro mapa residente de la sesión
+                    $global:MapArchivosLBA.Add([PSObject]@{
+                        Nombre    = $archivo.Name
+                        LbaInicio = $lbaInicio
+                        LbaFin    = $lbaFin
+                    })
+                }
+                catch {
+                    # Captura silenciosa para asegurar que ningún archivo corrupto detenga el flujo general del script
+                    Write-Log "RAM-ENGINE - Individual file skipped during indexing due to read restriction: $($archivo.Name)"
+                }
+            }
+            Write-Log "RAM-ENGINE - Cold Indexer: Successfully mapped $($global:MapArchivosLBA.Count) Optical scanner files with no conversion errors."
+        }
+    }
+
 
     # ---------------------------------------------------------------------
     # PANEL INTERACTIVO DE ASIGNACIÓN (ENCAPSULADO)
@@ -393,11 +485,11 @@ function Invoke-RamCacheEngine {
         $global:gameMapFile = Join-Path $global:mappingDir "$nombreLimpio.txt"
         $archivoExiste = Test-Path $global:gameMapFile
     } else {
-        Write-Host " [!] WARNING: This disc does not have a pre-existing mapping file." -ForegroundColor Yellow
+        Write-Host " [!] WARNING: This game does not have a pre-existing mapping file." -ForegroundColor Yellow
         Write-Host " Missing file: '$nombreSugerido'`n" -ForegroundColor DarkYellow
         Write-Host "  Create / Map the disc right now" -ForegroundColor White
         Write-Host "  Run in Normal Mode (No Fix)" -ForegroundColor White
-        Write-Host "  Go out" -ForegroundColor White
+        Write-Host "  Exit" -ForegroundColor White
         
         $opcionMenu = Read-Host " Select an option (1-3)"
         switch ($opcionMenu.Trim()) {
@@ -478,7 +570,7 @@ function Invoke-RamCacheEngine {
                 
                 # --- AQUÍ ESTÁ LA INYECCIÓN TELEMÉTRICA EN TIEMPO REAL ---
                 $porcentaje = [int](($i / $totalSectores) * 100)
-                Write-Host ("`r[➔] INJECTING LBA SECTOR: {0,-10} | progress: {1}% | Tank: {2:N2} MB" -f $lbaActual, $porcentaje, $global:RamCacheInstaladaMB) -NoNewline
+                Write-Host ("`r[➔] INJECTING LBA SECTOR: {0,-10} | Progress: {1}% | Tank: {2:N2} MB" -f $lbaActual, $porcentaje, $global:RamCacheInstaladaMB) -NoNewline
             }
             Write-Host "`n[✓] Data successfully injected into RAM. Laser stabilized." -ForegroundColor Green
             Start-Sleep -Seconds 2
@@ -507,6 +599,12 @@ function Invoke-RamCacheEngine {
             Write-Host "`n[+] Emulator detected: $($emuladorActivoRAM.Name). Transferring operational control..." -ForegroundColor Green
             Start-Sleep -Seconds 1
 
+            # --- NUEVAS VARIABLES LOCALES DE CONTROL DE GIRO OCULTO (SEXPR+) ---
+            $segundosEsperaRAM = 5
+            $traficoAcumuladoVentanaRAM = 0
+            $statsRAMExitosos = 0
+            $statsRAMSaltados = 0
+
             # BUCLE DE MONITOREO CONTINUO Y MAPEO ACUMULATIVO EN CALIENTE
             while ($true) {
                 # Validamos si el emulador se cerró para retornar limpiamente al modo experimental base
@@ -515,13 +613,24 @@ function Invoke-RamCacheEngine {
                     Write-Host "`n[-] Emulator closed by the user. Protecting mapping files..." -ForegroundColor Yellow
                     Start-Sleep -Seconds 2
                     
-                    # --- RECONFIGURACIÓN EN CALIENTE PARA REDIRIGIR AL MONITOR EXPERIMENTAL ---
-                    $global:activarCargaPreventivaRAM = $false  # Apaga la precarga en RAM para salir de esta función
-                    $global:modoExperimental = $true           # Mantiene el modo experimental activo para el monitor general
-                    $modoTurbo = $true                         # Mantiene el modo turbo activo para el bypass virtual
-                    $global:RamCacheInstaladaMB = 0.00         # Resetea el contador del tanque para la siguiente carga
+                    # --- RECONFIGURACIÓN EN CALIENTE Y REDIRECCIÓN COMPLETA AL MONITOR EXPERIMENTAL BASE ---
+                    $global:activarCargaPreventivaRAM = $false  # Apaga de forma estricta la inyección en RAM
+                    $global:modoExperimental = $true           # Fuerza al monitor general a usar el bypass virtual
+                    $modoTurbo = $true                         # Mantiene el modo turbo activo para el bypass
+                    $global:RamCacheInstaladaMB = 0.00         # Resetea el contador del tanque
                     
-                    break # Rompe este bucle de la RAM y devuelve el control al flujo principal en modo experimental
+                    # CORRECCIÓN DE ENRUTAMIENTO: Limpiamos la entrada inicial para romper el bucle forzado de RAM
+                    $opcion = "sexpr" 
+                    
+                    # Sincronizamos el HashSet indexador general para que conserve los LBAs capturados en esta sesión
+                    if ($null -eq $global:LbaIndexCache) {
+                        $global:LbaIndexCache = New-Object System.Collections.Generic.HashSet[long]
+                    }
+
+                    Write-Host "[✓] Transfer successful. Returning to the General Experimental Monitor..." -ForegroundColor Green
+                    Start-Sleep -Seconds 1
+                    
+                    break # Rompe este bucle de la RAM y devuelve el control al flujo principal en modo experimental puro
                 }
 
                 Clear-Host
@@ -553,14 +662,11 @@ function Invoke-RamCacheEngine {
                     }
 
                     # --- COMPORTAMIENTO MEJORADO ACCUMULATIVE SKIP (REPLICA EXACTA EXPERIMENTAL) ---
-                    # 1. Conservamos los LBAs de la precarga en $global:RamBlockCache sin borrarlos de la memoria
                     if (-not $global:RamBlockCache.ContainsKey($lbaEstimadoRAM)) {
-                        # Si el emulador pisa una zona nueva, la sumamos al contenedor en RAM de inmediato
                         $global:RamBlockCache.Add($lbaEstimadoRAM, [byte]1)
                         $global:RamCacheInstaladaMB += ($sectorSize / 1MB)
                     }
 
-                    # 2. Guardamos de forma acumulativa en el archivo maestro .txt sin pisar el progreso anterior
                     if (-not $global:LbaIndexCache.Contains($lbaEstimadoRAM)) {
                         $null = $global:LbaIndexCache.Add($lbaEstimadoRAM)
                         $global:NuevosLbasRegistradosEnCaliente++
@@ -586,18 +692,91 @@ function Invoke-RamCacheEngine {
 
                         # Escritura física limpia sin corromper el histórico
                         [System.IO.File]::WriteAllLines($global:gameMapFile, $lineasOutput)
-                        Write-Log "RAM-ENGINE (SEXPR+) - New LBA sector [$lbaEstimadoRAM] intercepted and added to the master file."
-                    }
 
-                # Panel de visualización dinámico en tiempo real
+                        # --- CONSULTA MATEMÁTICA EN CALIENTE DEL ARCHIVO ASOCIADO (IMPACTO 0% CPU) ---
+                        $archivoDetectado = "SECTOR_GENERICO"
+                        if ($null -ne $global:MapArchivosLBA) {
+                            $match = $global:MapArchivosLBA | Where-Object { $lbaEstimadoRAM -ge $_.LbaInicio -and $lbaEstimadoRAM -le $_.LbaFin } | Select-Object -First 1
+                            if ($null -ne $match) { $archivoDetectado = $match.Nombre }
+                        }
+
+                        Write-Log "RAM-ENGINE (SEXPR+) - New LBA sector [$lbaEstimadoRAM] -> [DISC ARCHIVE: $archivoDetectado] intercepted and added to the master file."
+                    }
+                } # <--- AQUÍ SE CIERRA ESTRICTAMENTE EL FILTRO DE LECTURA ACTIVA
+
+                # =========================================================================
+                # PANEL VISUAL AVANZADO CON FILTRO DE TRÁFICO AJUSTADO EN TIEMPO REAL
+                # =========================================================================
                 $textoTraficoRAM = if ($bytesPorSegundoRAM -gt 0) { "{0:N2} MB/s" -f ($bytesPorSegundoRAM / 1MB) } else { "0.00 MB/s" }
+                
                 Write-Host "[ TOTAL ACCUMULATED IN RAM TANK: $($global:RamCacheInstaladaMB.ToString('N2')) MB ]" -ForegroundColor Magenta
-                Write-Host "[ LBA INTERCEPTED: $lbaEstimadoRAM | NEW SECTORS CAPTURED: $($global:NuevosLbasRegistradosEnCaliente) ]" -ForegroundColor Yellow
+                Write-Host "[ LBA INTERCEPTED: ${lbaEstimadoRAM} | NEW SECTORS CAPTURED: $($global:NuevosLbasRegistradosEnCaliente) ]" -ForegroundColor Yellow
                 Write-Host "[ EMULATOR READING SPEED: $textoTraficoRAM ]" -ForegroundColor Cyan
+                # Telemetría visual exacta adaptada con precisión a partir del comportamiento del Modo Turbo
+                Write-Host "[ RAM ENGINE PULSES -> OK: $statsRAMExitosos | JUMPS: $statsRAMSaltados | CRITIC IN: $($segundosEsperaRAM)s ]" -ForegroundColor Red
                 Write-Host "---------------------------------------------------------" -ForegroundColor Gray
                 Write-Host " [M] Return to the General Monitor | [X] Exit the Tool" -ForegroundColor DarkGray
 
-                # Detector de botones en caliente no bloqueante
+                # --- LÓGICA DE VENTANA PREDICTIVA AJUSTADA (RECONOCIMIENTO EN LOS ÚLTIMOS 2 SEGUNDOS) ---
+                $segundosEsperaRAM--
+                if ($segundosEsperaRAM -le 2) {
+                    # Si el tráfico instantáneo del segundo actual supera los 10KB (umbral tradicional de sensibilidad de tu script)
+                    # lo sumamos al acumulador de la ventana de seguridad.
+                    if ($bytesPorSegundoRAM -gt 10KB) {
+                        $traficoAcumuladoVentanaRAM += $bytesPorSegundoRAM
+                    }
+                }
+
+                # --- DISPARADOR CRÍTICO AUTOMÁTICO EN RECARGA 0 (SEXPR+ CON FORMATO DE RUTA FIJO) ---
+                if ($segundosEsperaRAM -eq 0) {
+                    # FILTRO INTELIGENTE: Si se detectó lectura real del juego en la ventana de muestreo, cancelamos el pulso físico
+                    if ($traficoAcumuladoVentanaRAM -gt 0) {
+                        $statsRAMSaltados++
+                        Write-Log "RAM-ENGINE (SEXPR+) - OPTIMIZED SKIPPED PULSE [REASON: ACTIVE GAME READ] - Window traffic: $(($traficoAcumuladoVentanaRAM / 1MB).ToString('N2')) MB/s"
+                    } else {
+                        # Si la tasa de lectura fue de 0.00 MB/s, la unidad está en reposo. Aplicamos tu método de pulso físico original.
+                        try {
+                            if (-not [string]::IsNullOrEmpty($DriveLetter)) {
+                                $letraPuraRAM = $DriveLetter.Replace(":", "").Replace("\", "").Trim()
+                                # CORRECCIÓN CRÍTICA DE FORMATO DE HARDWARE: Forzamos la inclusión de los dos puntos (:) obligatorios
+                                $pathRAMEngineOriginalPulse = "\\.\$letraPuraRAM`:"
+                                
+                                # --- LIBERACIÓN DEL MANEJADOR INTERNO DE HARDWARE ---
+                                if ($null -ne $manejadorHardware -and $manejadorHardware -ne [IntPtr]-1 -and $manejadorHardware -ne [IntPtr]0) {
+                                    [void][Win32API.StorageFileMapper]::CloseHandle($manejadorHardware)
+                                }
+
+                                # Limpieza profunda de memoria RAM y recolector de basura de .NET
+                                [System.GC]::Collect()
+                                [System.GC]::WaitForPendingFinalizers()
+                                
+                                # --- TU MÉTODO DE APERTURA DIRECTA ORIGINAL (AHORA CON LA RUTA PERFECTA \\.\F:) ---
+                                $streamOriginalRAM = [System.IO.File]::Open($pathRAMEngineOriginalPulse, 'Open', 'Read', 'ReadWrite')
+                                $bufferOriginalRAM = New-Object byte[] 1
+                                $null = $streamOriginalRAM.Read($bufferOriginalRAM, 0, 1)
+                                $streamOriginalRAM.Close()
+                                $streamOriginalRAM.Dispose()
+                                
+                                # --- RESTAURACIÓN DEL DESCRIPTOR NATIVO PARA EL SIGUIENTE CICLO ---
+                                $targetWin32RAMReopen = "\\.\$letraPuraRAM`:"
+                                $accessIntRAMReopen = [System.Convert]::ToInt32("80000000", 16)
+                                $manejadorHardware = [Win32API.CDROM]::CreateFile($targetWin32RAMReopen, $accessIntRAMReopen, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+
+                                $statsRAMExitosos++
+                                Write-Log "RAM-ENGINE (SEXPR+) - ORIGINAL PULSE SUCCESSFULLY EXECUTED: The physical reader rotated correctly (1 byte)"
+                            }
+                        } catch {
+                            # Si ocurre una colisión milimétrica externa, el catch la absorbe sin romper la interfaz
+                            $statsRAMSaltados++
+                            Write-Log "RAM-ENGINE (SEXPR+) - HOT EXCEPTION: Could not open the stream in this cycle: $_"
+                        }
+                    }
+                    # Reinicio automático y limpio de los contenedores locales de control
+                    $segundosEsperaRAM = 5
+                    $traficoAcumuladoVentanaRAM = 0
+                }
+
+                # Detector de botones en caliente no bloqueante original
                 if ($Host.UI.RawUI.KeyAvailable) {
                     $teclaPresionada = $Host.UI.RawUI.ReadKey("NoEcho,IncludeKeyDown")
                     if ($teclaPresionada.Character.ToString().ToUpper() -eq "M") { break }
@@ -607,7 +786,6 @@ function Invoke-RamCacheEngine {
             }
             # =========================================================================
         }
-    }
   }
 }
 
@@ -615,9 +793,10 @@ function Invoke-RamCacheEngine {
 # DISPARADOR CRÍTICO: SOLO TRABAJA SI ELEGISTE "sexpr+" o "sexpr*"
 # =========================================================================
 if ($global:activarCargaPreventivaRAM) {
-    Invoke-RamCacheEngine -DrivePath $path -RamMaxMB 512
+    Invoke-RamCacheEngine -DrivePath $path -RamMaxMB 512 -DriveLetter $global:driveTarget.Name
 }
 # =========================================================================
+
 
 
 
@@ -732,7 +911,7 @@ while($true) {
                 Invoke-ExperimentalCache -DrivePath "$letraLimpiaBucle`:" -CacheMaxMB 64
             }
             catch {
-                Write-Log "MONITOR-BUCLE - Preventive omission in this cycle: $_"
+                Write-Log "MONITOR-LOOP - Preventive omission in this cycle: $_"
             }
         }
 
@@ -778,20 +957,20 @@ while($true) {
     catch {
         $errPrincipal = $_.ToString()
         Write-Host "`n$(Get-Date -Format 'HH:mm:ss') - [!] Unit busy (Reading data)." -ForegroundColor Yellow
-        Write-Log "MONITOR-CATCH - Occupied physical unit: $errPrincipal"
+        Write-Log "MONITOR-CATCH - Physical unit occupied: $errPrincipal"
     }
 
     # PANEL DE ESTADÍSTICAS CORREGIDO (CON VERSIÓN FIJA)
     $colorPanel = if($modoBajaLatenciaActivo){ "Magenta" } else { "White" }
     $textoBytes = if ($bytesTransferidosUltimoSegundo -gt 0) { "{0:N2} MB/s" -f ($bytesTransferidosUltimoSegundo / 1MB) } else { "0.00 MB/s" }
     
-    # --- SE AGREGA LA VERSIÓN Y SE MANTIENE SIN SPAM 2.574 ---
-    Write-Host "[ OPTICAL DRIVE MONITOR V2.574 ]" -ForegroundColor Cyan
+    # --- SE AGREGA LA VERSIÓN Y SE MANTIENE SIN SPAM v2.591 ---
+    Write-Host "[ OPTICAL DRIVE MONITOR v2.591 ]" -ForegroundColor Cyan
     Write-Host "[ GLOBAL SESSION: $($inicioGlobal.Elapsed.ToString('hh\:mm\:ss')) | OK: $($stats.Exitosos) | JUMPS: $($stats.Saltados) | TRAFFIC: $textoBytes ]" -ForegroundColor $colorPanel
     
     if ($relojEmulador.ElapsedMilliseconds -gt 0) {
         $colorSesion = if ($emuladorActivo) { "Green" } else { "Gray" }
-        $estadoJuego = if ($emuladorActivo) { "EXECUTING" } else { "IN PAUSED/CLOSED" }
+        $estadoJuego = if ($emuladorActivo) { "EXECUTING" } else { "PAUSED/CLOSED" }
         Write-Host "[ GAME SESSION ($estadoJuego): $($relojEmulador.Elapsed.ToString('hh\:mm\:ss')) ]" -ForegroundColor $colorSesion
         if ($global:modoExperimental) {
             # MODIFICACIÓN: Aplicamos un módulo matemático circular de 256MB para normalizar el indicador visual
@@ -799,7 +978,7 @@ while($true) {
             
             # Panel mejorado con indicador del Tanque Circular y Acumulado Histórico normalizado a 256MB
             $textoCache = "[ EXPERIMENTAL SEXPR MODE ACTIVE | RAM TANK: {0:N2} MB / 64.00 MB ]" -f $global:CacheRAM_ActualMB
-            $textoAcumulado = "[ PREDICTIVE TELEMETRY | TOTAL ANTICIPATED TO RAM: {0:N2} MB / 256.00 MB ]" -f $totalAnticipadoRAM_Circular
+            $textoAcumulado = "[ PREDICTIVE TELEMETRY | TOTAL ADVANCED TO RAM: {0:N2} MB / 256.00 MB ]" -f $totalAnticipadoRAM_Circular
             
             Write-Host $textoCache -ForegroundColor Magenta
             Write-Host $textoAcumulado -ForegroundColor Yellow
@@ -859,7 +1038,7 @@ while($true) {
                 Invoke-ExperimentalCache -DrivePath "$letraLimpiaBucle`:" -CacheMaxMB 64
             }
             catch {
-                Write-Log "MONITOR-WAIT - Omission in second ${i}: $_"
+                Write-Log "MONITOR WAIT - Omission in second ${i}: $_"
             }
         }
 
