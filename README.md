@@ -41,7 +41,13 @@ To ensure it works correctly, simply run the `.bat` file. This launches PowerShe
   <summary><strong>Click to expand version history</strong></summary>
   <br>
 
-  * **v2.574 (Current)**
+  * **v2.591 (Current)**
+    * A "pulse" system along with a mechanism to bypass it has been added to the "experimental+" feature to ensure the drive continues to operate without interruption.
+    * Identification of files corresponding to specific LBAs has been added to the main log, allowing you to see what is being loaded into RAM (this is still a work in progress, but I am making headway).
+    * Improved log file.
+    * New C# code added.
+    * Several last minute bugs have been fixed.
+  * **v2.574**
     * Critical bugs that prevented the selection of previously functional options thereby limiting their operation have been fixed.
     * Data is now being loaded into RAM; while the amount is currently small, it marks the beginning of the intended goal though there is still a long way to go (approximately 1–2 MB).
     * Several critical issues in the codebase have been resolved, and functions that were poorly implemented have been cleaned up, partially achieving the objective.
